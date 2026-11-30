@@ -71,6 +71,18 @@ await pool.query(`
     kind TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS heartbeats_ts ON heartbeats (ts);
+
+  -- Every request to /alchemy or /blockdaemon that failed (status 400+) or was slow (over 3 s).
+  -- Lets us see if WE ever caused a provider to retry or back off.
+  CREATE TABLE IF NOT EXISTS failures (
+    id       BIGSERIAL PRIMARY KEY,
+    ts       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    provider TEXT,
+    method   TEXT,
+    status   INTEGER,
+    ms       INTEGER,
+    message  TEXT
+  );
 `)
 
 await pool.query("INSERT INTO heartbeats (kind) VALUES ('boot')")
@@ -370,12 +382,39 @@ async function ingest(c, opts) {
     })
   } catch (e) {
     console.error(`[${opts.provider}] DB write failed: ${e.message} RAW=${raw}`)
+    c.set('fail_msg', `db_write_failed: ${e.message}`)
     return c.text('db error', 500)
   }
   return c.text('ok')
 }
 
 const app = new Hono()
+
+// Every response: never cache (so dashboards and fetch tools always see live data), and say when
+// it was served. Webhook requests that fail or are slow are written to the `failures` table.
+app.use('*', async (c, next) => {
+  const t0 = Date.now()
+  await next()
+  c.header('Cache-Control', 'no-store')
+  c.header('X-Served-At', new Date().toISOString())
+  const provider =
+    c.req.path === '/alchemy' ? 'alchemy' : c.req.path === '/blockdaemon' ? 'blockdaemon' : null
+  const ms = Date.now() - t0
+  if (provider && (c.res.status >= 400 || ms > 3000)) {
+    pool
+      .query(
+        'INSERT INTO failures (provider, method, status, ms, message) VALUES ($1,$2,$3,$4,$5)',
+        [provider, c.req.method, c.res.status, ms, c.get('fail_msg') ?? (ms > 3000 ? 'slow' : null)],
+      )
+      .catch((e) => console.error('failure log failed', e.message))
+  }
+})
+
+app.onError((e, c) => {
+  console.error('unhandled error', e)
+  c.set('fail_msg', `unhandled: ${e.message}`)
+  return c.text('error', 500)
+})
 
 app.get('/health', (c) => c.text('ok'))
 
@@ -423,16 +462,40 @@ app.post('/blockdaemon', (c) =>
 // ---- Viewing ---------------------------------------------------------------
 const guard = (c) => !VIEW_TOKEN || c.req.query('key') === VIEW_TOKEN
 
+// Raw deliveries, newest first.
+//   ?provider=alchemy|blockdaemon  ?type=unified_confirmed_tx  ?tx=<txid>  ?block=<height>
+//   ?since=ISO  ?limit=50 (max 500)  ?compact=1  (compact leaves out the big body and adds summary columns)
 app.get('/events', async (c) => {
   if (!guard(c)) return c.text('forbidden', 403)
-  const limit = Math.min(Number(c.req.query('limit') ?? 50), 500)
-  const provider = c.req.query('provider')
+  const limit = Math.min(Math.max(Number(c.req.query('limit') ?? 50) || 50, 1), 500)
+  const compact = c.req.query('compact') === '1'
+  const s = c.req.query('since') ? new Date(c.req.query('since')) : null
+  const since = s && !Number.isNaN(s.getTime()) ? s : null
   const { rows } = await pool.query(
-    `SELECT id, provider, received_at, verified, event_type, dup_of, note, body
-       FROM events
-      WHERE ($1::text IS NULL OR provider = $1)
-      ORDER BY id DESC LIMIT $2`,
-    [provider ?? null, limit],
+    `SELECT e.id, e.provider, e.received_at, e.verified, e.event_type, e.dup_of, e.note,
+            coalesce(e.body->'data'->>'tx_id', e.body->'data'->>'enclosing_tx_id') AS tx_id,
+            coalesce(e.body->'data'->>'block_number', e.body->'event'->'activity'->0->>'blockHeight') AS block_height,
+            CASE WHEN jsonb_typeof(e.body->'event'->'activity') = 'array'
+                 THEN jsonb_array_length(e.body->'event'->'activity') END AS alchemy_entries,
+            (SELECT count(DISTINCT t.tx_id)::int FROM tx_events t WHERE t.event_id = e.id) AS tx_count,
+            (SELECT array_agg(DISTINCT t.address) FROM tx_events t WHERE t.event_id = e.id) AS tracked_addresses
+            ${compact ? '' : ', e.body'}
+       FROM events e
+      WHERE ($1::text IS NULL OR e.provider = $1)
+        AND ($2::text IS NULL OR e.event_type = $2)
+        AND ($3::text IS NULL OR e.id IN (SELECT event_id FROM tx_events WHERE tx_id = $3))
+        AND ($4::text IS NULL OR e.body->'data'->>'block_number' = $4
+             OR e.body->'event'->'activity'->0->>'blockHeight' = $4)
+        AND ($5::timestamptz IS NULL OR e.received_at >= $5)
+      ORDER BY e.id DESC LIMIT $6`,
+    [
+      c.req.query('provider') ?? null,
+      c.req.query('type') ?? null,
+      c.req.query('tx') ?? null,
+      c.req.query('block') ?? null,
+      since,
+      limit,
+    ],
   )
   return c.json(rows)
 })
@@ -444,7 +507,7 @@ app.get('/stats', async (c) => {
             min(received_at) AS first_seen, max(received_at) AS last_seen
        FROM events GROUP BY 1,2,3 ORDER BY 1,2,3`,
   )
-  return c.json(rows)
+  return c.json({ served_at: new Date().toISOString(), rows })
 })
 
 // ---- Comparison ------------------------------------------------------------
@@ -608,7 +671,10 @@ app.get('/compare', async (c) => {
       pool.query(pendingSql, [grace, since]).then((r) => r.rows),
     ])
 
+  const latest = await pool.query('SELECT max(received_at) AS t FROM events')
   return c.json({
+    served_at: new Date().toISOString(),
+    latest_event_at: latest.rows[0]?.t ?? null,
     grace_minutes: grace,
     since: since?.toISOString() ?? null,
     note: 'delay = Alchemy arrival minus Blockdaemon CONFIRMED arrival (seconds): positive = Alchemy later, negative = Alchemy first. nets are in satoshis',
@@ -649,6 +715,112 @@ app.get('/pairs', async (c) => {
     [grace, since],
   )
   return c.json(rows)
+})
+
+// Block by block: Alchemy's delivery next to every Blockdaemon event for the same block.
+//   ?limit=20 (max 200)  ?since=ISO  ?block=<height>
+// Blockdaemon's pending_tx_removed has no block number of its own, so it is matched to its block
+// through its transaction id. Pending alerts are counted separately (they arrive minutes earlier).
+app.get('/blocks', async (c) => {
+  if (!guard(c)) return c.text('forbidden', 403)
+  const limit = Math.min(Math.max(Number(c.req.query('limit') ?? 20) || 20, 1), 200)
+  const s = c.req.query('since') ? new Date(c.req.query('since')) : null
+  const since = s && !Number.isNaN(s.getTime()) ? s : null
+  const b = Number(c.req.query('block'))
+  const { rows } = await pool.query(
+    `WITH al AS (
+       SELECT CASE WHEN e.body->'event'->'activity'->0->>'blockHeight' ~ '^[0-9]+$'
+                   THEN (e.body->'event'->'activity'->0->>'blockHeight')::bigint END AS h,
+              e.received_at,
+              CASE WHEN jsonb_typeof(e.body->'event'->'activity') = 'array'
+                   THEN jsonb_array_length(e.body->'event'->'activity') END AS entries
+         FROM events e WHERE e.provider = 'alchemy' AND e.body IS NOT NULL),
+     al2 AS (
+       SELECT h, count(*)::int AS deliveries, sum(entries)::int AS entries, min(received_at) AS t
+         FROM al WHERE h IS NOT NULL GROUP BY h),
+     bd0 AS (
+       SELECT e.event_type, e.received_at,
+              coalesce(e.body->'data'->>'tx_id', e.body->'data'->>'enclosing_tx_id') AS tx,
+              CASE WHEN e.body->'data'->>'block_number' ~ '^[0-9]+$'
+                   THEN (e.body->'data'->>'block_number')::bigint END AS h
+         FROM events e WHERE e.provider = 'blockdaemon' AND e.body IS NOT NULL),
+     txh AS (SELECT tx, max(h) AS h FROM bd0 WHERE h IS NOT NULL AND tx IS NOT NULL GROUP BY tx),
+     bd1 AS (
+       SELECT bd0.event_type, bd0.received_at, coalesce(bd0.h, txh.h) AS h
+         FROM bd0 LEFT JOIN txh ON txh.tx = bd0.tx),
+     bt AS (
+       SELECT h, event_type, count(*)::int AS n FROM bd1
+        WHERE h IS NOT NULL AND event_type <> 'unified_pending_tx' GROUP BY 1, 2),
+     bd AS (SELECT h, sum(n)::int AS events, jsonb_object_agg(event_type, n) AS by_type FROM bt GROUP BY h),
+     bt2 AS (
+       SELECT h, min(received_at) AS first_at, max(received_at) AS last_at FROM bd1
+        WHERE h IS NOT NULL AND event_type <> 'unified_pending_tx' GROUP BY h),
+     pd AS (
+       SELECT h, count(*)::int AS pending_alerts, min(received_at) AS earliest FROM bd1
+        WHERE h IS NOT NULL AND event_type = 'unified_pending_tx' GROUP BY h)
+     SELECT coalesce(al2.h, bd.h) AS block_height,
+            al2.deliveries AS alchemy_deliveries, al2.entries AS alchemy_entries, al2.t AS alchemy_at,
+            bd.events AS blockdaemon_events, bd.by_type AS blockdaemon_by_type,
+            bt2.first_at AS blockdaemon_first, bt2.last_at AS blockdaemon_last,
+            round(extract(epoch FROM bt2.last_at - bt2.first_at)::numeric, 2)::float8 AS blockdaemon_spread_sec,
+            round(extract(epoch FROM al2.t - bt2.first_at)::numeric, 2)::float8 AS alchemy_minus_blockdaemon_first_sec,
+            coalesce(pd.pending_alerts, 0) AS blockdaemon_pending_alerts,
+            round(extract(epoch FROM bt2.first_at - pd.earliest)::numeric, 1)::float8 AS earliest_pending_lead_sec
+       FROM al2 FULL JOIN bd ON bd.h = al2.h
+       LEFT JOIN bt2 ON bt2.h = coalesce(al2.h, bd.h)
+       LEFT JOIN pd ON pd.h = coalesce(al2.h, bd.h)
+      WHERE ($1::timestamptz IS NULL OR least(al2.t, bt2.first_at) >= $1)
+        AND ($3::bigint IS NULL OR coalesce(al2.h, bd.h) = $3)
+      ORDER BY coalesce(al2.h, bd.h) DESC LIMIT $2`,
+    [since, limit, Number.isFinite(b) && b > 0 ? b : null],
+  )
+  return c.json({ served_at: new Date().toISOString(), rows })
+})
+
+// Volume, bursts, silences, lag and our own failures, per provider.
+app.get('/volume', async (c) => {
+  if (!guard(c)) return c.text('forbidden', 403)
+  const q = (sql) => pool.query(sql).then((r) => r.rows)
+  const [byType, busiest, silences, lag, failCounts, failRecent, latest] = await Promise.all([
+    q(`SELECT provider, event_type, count(*)::int AS n,
+              min(received_at) AS first_seen, max(received_at) AS last_seen
+         FROM events GROUP BY 1, 2 ORDER BY 1, 2`),
+    q(`SELECT provider, minute, n FROM (
+         SELECT provider, date_trunc('minute', received_at) AS minute, count(*)::int AS n,
+                row_number() OVER (PARTITION BY provider ORDER BY count(*) DESC) AS rk
+           FROM events GROUP BY 1, 2) x
+        WHERE rk <= 10 ORDER BY provider, n DESC`),
+    q(`SELECT provider, prev_at AS from_ts, received_at AS to_ts,
+              round(extract(epoch FROM received_at - prev_at) / 60)::int AS gap_minutes
+         FROM (SELECT provider, received_at,
+                      lag(received_at) OVER (PARTITION BY provider ORDER BY received_at) AS prev_at
+                 FROM events) g
+        WHERE received_at - prev_at > interval '30 minutes'
+        ORDER BY received_at DESC LIMIT 50`),
+    q(`SELECT provider, count(*)::int AS n,
+              percentile_cont(0.5) WITHIN GROUP (ORDER BY l) AS median_lag_sec,
+              percentile_cont(0.95) WITHIN GROUP (ORDER BY l) AS p95_lag_sec,
+              max(l)::float8 AS max_lag_sec,
+              count(*) FILTER (WHERE l > 120)::int AS over_2_min,
+              count(*) FILTER (WHERE l > 600)::int AS over_10_min
+         FROM (SELECT provider, extract(epoch FROM received_at - block_time) AS l
+                 FROM tx_events WHERE status = 'confirmed' AND block_time IS NOT NULL) x
+        GROUP BY 1 ORDER BY 1`),
+    q(`SELECT provider, status, count(*)::int AS n, max(ts) AS last_at FROM failures GROUP BY 1, 2 ORDER BY 1, 2`),
+    q(`SELECT ts, provider, method, status, ms, message FROM failures ORDER BY id DESC LIMIT 50`),
+    q(`SELECT max(received_at) AS t FROM events`),
+  ])
+  return c.json({
+    served_at: new Date().toISOString(),
+    latest_event_at: latest[0]?.t ?? null,
+    note: 'silences = more than 30 min between two deliveries from one provider (a quiet chain can do that for Alchemy). lag = our arrival time minus the block timestamp; replays show up as a large over_2_min / over_10_min.',
+    by_type: byType,
+    busiest_minutes: busiest,
+    silences,
+    lag_after_block_time: lag,
+    our_failures_by_status: failCounts,
+    our_failures_recent: failRecent,
+  })
 })
 
 serve({ fetch: app.fetch, port: Number(PORT), hostname: '0.0.0.0' }, (i) =>
