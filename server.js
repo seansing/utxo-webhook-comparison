@@ -9,6 +9,7 @@ const {
   ALCHEMY_SIGNING_KEY, // from the Alchemy webhook page in the dashboard
   BLOCKDAEMON_SECRET, // the `secret` you set when creating the Blockdaemon target (10+ chars)
   VIEW_TOKEN, // optional: protects /events, /stats and /compare (?key=...)
+  CLEAN_FROM = '2026-11-23T10:53:00Z', // /compare and /pairs ignore pairs first seen before this (startup replay); ?since=all removes the limit
 } = process.env
 
 if (!DATABASE_URL) {
@@ -418,6 +419,19 @@ app.onError((e, c) => {
 
 app.get('/health', (c) => c.text('ok'))
 
+// Index of the viewing endpoints (add ?key=<VIEW_TOKEN> to each when a token is set).
+app.get('/', (c) =>
+  c.json({
+    '/compare': 'summary, delay percentiles + delay_histogram_2s, pending stats, per-wallet table, duplicates, receiver gaps. ?since=all includes the Nov 23 replay',
+    '/pairs': 'one row per (tx, address). ?only=mismatch | no_pending | no_pending_non_coinbase | alchemy_first  ?limit=',
+    '/blocks': 'per block: Alchemy delivery next to every Blockdaemon event. ?block=<height>  ?limit=  ?since=',
+    '/events': 'raw deliveries. ?provider= ?type= ?tx=<txid> ?block=<height> ?since= ?limit= ?compact=1 ?dups=1',
+    '/volume': 'event counts by type, busiest minutes, silences, lag after block time, our own failures',
+    '/stats': 'event counts by provider and type',
+    '/health': 'ok',
+  }),
+)
+
 // ---- Alchemy ---------------------------------------------------------------
 // Signature: X-Alchemy-Signature = hex( HMAC_SHA256(signing_key, rawBody) )
 app.post('/alchemy', (c) =>
@@ -465,6 +479,7 @@ const guard = (c) => !VIEW_TOKEN || c.req.query('key') === VIEW_TOKEN
 // Raw deliveries, newest first.
 //   ?provider=alchemy|blockdaemon  ?type=unified_confirmed_tx  ?tx=<txid>  ?block=<height>
 //   ?since=ISO  ?limit=50 (max 500)  ?compact=1  (compact leaves out the big body and adds summary columns)
+//   ?dups=1  only exact duplicate bodies (a provider re-sending the same delivery)
 app.get('/events', async (c) => {
   if (!guard(c)) return c.text('forbidden', 403)
   const limit = Math.min(Math.max(Number(c.req.query('limit') ?? 50) || 50, 1), 500)
@@ -487,6 +502,7 @@ app.get('/events', async (c) => {
         AND ($4::text IS NULL OR e.body->'data'->>'block_number' = $4
              OR e.body->'event'->'activity'->0->>'blockHeight' = $4)
         AND ($5::timestamptz IS NULL OR e.received_at >= $5)
+        AND ($7::boolean IS NOT TRUE OR e.dup_of IS NOT NULL)
       ORDER BY e.id DESC LIMIT $6`,
     [
       c.req.query('provider') ?? null,
@@ -495,6 +511,7 @@ app.get('/events', async (c) => {
       c.req.query('block') ?? null,
       since,
       limit,
+      c.req.query('dups') === '1',
     ],
   )
   return c.json(rows)
@@ -513,7 +530,7 @@ app.get('/stats', async (c) => {
 // ---- Comparison ------------------------------------------------------------
 // Everything is matched on (transaction, tracked address).
 //   ?grace=10   ignore pairs first seen in the last N minutes (still in flight)
-//   ?since=ISO  ignore pairs first seen before this time
+//   ?since=ISO  ignore pairs first seen before this time (default CLEAN_FROM; since=all = no limit)
 // Alchemy gives netValue directly; for Blockdaemon we compute it as (sum of outputs to the address)
 // minus (sum of inputs from the address), so the two can be checked against each other.
 // delay_sec = (when Alchemy's alert arrived) minus (when Blockdaemon's CONFIRMED alert arrived).
@@ -557,7 +574,8 @@ const JOINED = `
 function windowParams(c) {
   const g = Number(c.req.query('grace') ?? 10)
   const grace = Number.isFinite(g) ? Math.floor(g) : 10
-  const s = c.req.query('since') ? new Date(c.req.query('since')) : null
+  const q = c.req.query('since') ?? CLEAN_FROM
+  const s = q && q !== 'all' ? new Date(q) : null
   const since = s && !Number.isNaN(s.getTime()) ? s : null
   return { grace, since }
 }
@@ -595,7 +613,7 @@ app.get('/compare', async (c) => {
            max(extract(epoch FROM confirmed_at - pending_at))::float8 AS max_pending_lead_sec
       FROM pj`
 
-  const [summary, mismatches, labels, byAddress, byBatch, byCoinbase, deliveries, gaps, pendingRows] =
+  const [summary, mismatches, labels, byAddress, byBatch, byCoinbase, deliveries, gaps, pendingRows, histogram] =
     await Promise.all([
       q(`SELECT count(*)::int AS pairs_seen,
                 count(*) FILTER (WHERE alchemy_first IS NOT NULL AND blockdaemon_first IS NOT NULL)::int AS both,
@@ -636,6 +654,9 @@ app.get('/compare', async (c) => {
                     count(*) FILTER (WHERE x.tx_id IS NOT NULL AND x.blockdaemon_first IS NULL)::int AS alchemy_only,
                     count(*) FILTER (WHERE x.tx_id IS NOT NULL AND x.alchemy_first IS NULL)::int AS blockdaemon_only,
                     count(*) FILTER (WHERE x.had_pending)::int AS had_pending,
+                    count(*) FILTER (WHERE x.coinbase)::int AS coinbase_pairs,
+                    count(*) FILTER (WHERE x.blockdaemon_first IS NOT NULL AND NOT x.had_pending
+                                       AND NOT coalesce(x.coinbase, false))::int AS no_pending_non_coinbase,
                     percentile_cont(0.5) WITHIN GROUP (ORDER BY x.delay_sec) AS median_delay_sec,
                     max(coalesce(x.alchemy_first, x.blockdaemon_first)) AS last_seen
                FROM tr LEFT JOIN j x ON x.address = tr.address
@@ -657,7 +678,9 @@ app.get('/compare', async (c) => {
           `SELECT provider, count(*)::int AS deliveries,
                   count(*) FILTER (WHERE verified IS FALSE)::int AS bad_signature,
                   count(*) FILTER (WHERE dup_of IS NOT NULL)::int AS exact_duplicates,
-                  count(*) FILTER (WHERE note IS NOT NULL)::int AS with_notes
+                  count(*) FILTER (WHERE note IS NOT NULL)::int AS with_notes,
+                  coalesce(sum(CASE WHEN jsonb_typeof(body->'event'->'activity') = 'array'
+                                    THEN jsonb_array_length(body->'event'->'activity') END), 0)::int AS alchemy_entries
              FROM events GROUP BY 1 ORDER BY 1`,
         )
         .then((r) => r.rows),
@@ -669,6 +692,9 @@ app.get('/compare', async (c) => {
         )
         .then((r) => r.rows),
       pool.query(pendingSql, [grace, since]).then((r) => r.rows),
+      // How the delay is spread: 2-second buckets (from_sec = start of the bucket; -2 = Alchemy first).
+      q(`SELECT (floor(delay_sec / 2) * 2)::int AS from_sec, count(*)::int AS pairs
+           FROM j WHERE delay_sec IS NOT NULL GROUP BY 1 ORDER BY 1`),
     ])
 
   const latest = await pool.query('SELECT max(received_at) AS t FROM events')
@@ -679,6 +705,7 @@ app.get('/compare', async (c) => {
     since: since?.toISOString() ?? null,
     note: 'delay = Alchemy arrival minus Blockdaemon CONFIRMED arrival (seconds): positive = Alchemy later, negative = Alchemy first. nets are in satoshis',
     summary: summary[0],
+    delay_histogram_2s: histogram,
     mismatches,
     pending_labels: labels[0],
     blockdaemon_pending: pendingRows[0],
@@ -691,7 +718,8 @@ app.get('/compare', async (c) => {
 })
 
 // One row per (transaction, address) so you can sort and filter it yourself.
-//   ?limit=50 (max 1000)  ?only=mismatch | no_pending | alchemy_first   plus ?since= and ?grace=
+//   ?limit=50 (max 1000)  ?only=mismatch | no_pending | no_pending_non_coinbase | alchemy_first
+//   plus ?since= (default CLEAN_FROM, or since=all) and ?grace=
 app.get('/pairs', async (c) => {
   if (!guard(c)) return c.text('forbidden', 403)
   const { grace, since } = windowParams(c)
@@ -702,9 +730,11 @@ app.get('/pairs', async (c) => {
       ? 'WHERE blockdaemon_first IS NULL OR alchemy_first IS NULL OR alchemy_net IS DISTINCT FROM blockdaemon_net'
       : only === 'no_pending'
         ? 'WHERE blockdaemon_first IS NOT NULL AND NOT had_pending'
-        : only === 'alchemy_first'
-          ? 'WHERE delay_sec < 0'
-          : ''
+        : only === 'no_pending_non_coinbase'
+          ? 'WHERE blockdaemon_first IS NOT NULL AND NOT had_pending AND NOT coalesce(coinbase, false)'
+          : only === 'alchemy_first'
+            ? 'WHERE delay_sec < 0'
+            : ''
   const { rows } = await pool.query(
     JOINED +
       ` SELECT tx_id, address, had_pending, round(delay_sec::numeric, 2)::float8 AS delay_sec,
