@@ -428,6 +428,7 @@ app.get('/', (c) =>
     '/events': 'raw deliveries. ?provider= ?type= ?tx=<txid> ?block=<height> ?since= ?limit= ?compact=1 ?dups=1',
     '/volume': 'event counts by type, busiest minutes, silences, lag after block time, our own failures',
     '/stats': 'event counts by provider and type',
+    '/facts': 'payload field names and types, direction/status counts, balance check, Nov 23 replay chronology, receiver boots (no parameters)',
     '/health': 'ok',
   }),
 )
@@ -530,7 +531,7 @@ app.get('/stats', async (c) => {
 // ---- Comparison ------------------------------------------------------------
 // Everything is matched on (transaction, tracked address).
 //   ?grace=10   ignore pairs first seen in the last N minutes (still in flight)
-//   ?since=ISO  ignore pairs first seen before this time (default CLEAN_FROM; since=all = no limit)
+//   ?since=ISO  ignore pairs first seen before this time
 // Alchemy gives netValue directly; for Blockdaemon we compute it as (sum of outputs to the address)
 // minus (sum of inputs from the address), so the two can be checked against each other.
 // delay_sec = (when Alchemy's alert arrived) minus (when Blockdaemon's CONFIRMED alert arrived).
@@ -733,8 +734,8 @@ app.get('/pairs', async (c) => {
         : only === 'no_pending_non_coinbase'
           ? 'WHERE blockdaemon_first IS NOT NULL AND NOT had_pending AND NOT coalesce(coinbase, false)'
           : only === 'alchemy_first'
-            ? 'WHERE delay_sec < 0'
-            : ''
+          ? 'WHERE delay_sec < 0'
+          : ''
   const { rows } = await pool.query(
     JOINED +
       ` SELECT tx_id, address, had_pending, round(delay_sec::numeric, 2)::float8 AS delay_sec,
@@ -850,6 +851,126 @@ app.get('/volume', async (c) => {
     lag_after_block_time: lag,
     our_failures_by_status: failCounts,
     our_failures_recent: failRecent,
+  })
+})
+
+// Evidence for the report in one URL with no parameters (so any fetch tool returns it as is).
+// Everything here is read from what the receiver stored; nothing is taken from provider docs.
+app.get('/facts', async (c) => {
+  if (!guard(c)) return c.text('forbidden', 403)
+  const rows = (sql, params = []) => pool.query(sql, params).then((r) => r.rows)
+  const kind = (v) => (v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v)
+  const shape = (o) =>
+    o && typeof o === 'object' && !Array.isArray(o)
+      ? Object.fromEntries(Object.entries(o).map(([k, v]) => [k, kind(v)]))
+      : null
+  const latest = async (provider, where) =>
+    (await rows(`SELECT body FROM events WHERE provider = $1 AND ${where} ORDER BY id DESC LIMIT 1`, [provider]))[0]?.body ?? null
+
+  // 1) What the payloads really contain (field names and value types, latest sample of each).
+  const alBody = await latest(
+    'alchemy',
+    "jsonb_typeof(body->'event'->'activity') = 'array' AND jsonb_array_length(body->'event'->'activity') > 0",
+  )
+  const act = alBody?.event?.activity?.[0]
+  const bdTx = await latest('blockdaemon', "event_type = 'unified_confirmed_tx'")
+  const bdPending = await latest('blockdaemon', "event_type = 'unified_pending_tx'")
+  const bdBalance = await latest('blockdaemon', "event_type = 'unified_confirmed_balance'")
+  const payload_shapes = {
+    alchemy_envelope: shape(alBody),
+    alchemy_event: shape(alBody?.event),
+    alchemy_activity_entry: shape(act),
+    alchemy_input: shape(act?.inputs?.[0]),
+    alchemy_output: shape(act?.outputs?.[0]),
+    blockdaemon_envelope: shape(bdTx),
+    blockdaemon_confirmed_tx_data: shape(bdTx?.data),
+    blockdaemon_transfer: shape(bdTx?.data?.transfers?.[0]),
+    blockdaemon_pending_tx_data: shape(bdPending?.data),
+    blockdaemon_balance_data: shape(bdBalance?.data),
+  }
+
+  // 2) Values seen: direction, status, event types, and whether Blockdaemon transfers ever have `to`.
+  const [alchemy_direction, alchemy_status, blockdaemon_event_types, transfers_to] = await Promise.all([
+    rows("SELECT direction, count(*)::int AS n FROM tx_events WHERE provider = 'alchemy' GROUP BY 1 ORDER BY 2 DESC"),
+    rows("SELECT status, count(*)::int AS n FROM tx_events WHERE provider = 'alchemy' GROUP BY 1 ORDER BY 2 DESC"),
+    rows("SELECT event_type, count(*)::int AS n FROM events WHERE provider = 'blockdaemon' GROUP BY 1 ORDER BY 2 DESC"),
+    rows(`SELECT count(*)::int AS transfers, count(*) FILTER (WHERE jsonb_exists(t, 'to'))::int AS with_to
+            FROM events e, jsonb_array_elements(e.body->'data'->'transfers') t
+           WHERE e.provider = 'blockdaemon' AND jsonb_typeof(e.body->'data'->'transfers') = 'array'`),
+  ])
+
+  // 3) Balance: does a Blockdaemon balance event equal the running total of Alchemy's netValue?
+  //    For each balance event we compare (balance now - balance at the wallet's previous balance event)
+  //    with the sum of Alchemy netValue for that wallet over the blocks in between.
+  const bal = await rows(`
+    WITH bal AS (
+      SELECT DISTINCT ON (a, h) body->'data'->>'address' AS a, (body->'data'->>'block_number')::bigint AS h,
+             (body->'data'->>'value')::numeric AS v
+        FROM events
+       WHERE provider = 'blockdaemon' AND event_type = 'unified_confirmed_balance'
+         AND body->'data'->>'block_number' ~ '^[0-9]+$' AND body->'data'->>'value' ~ '^-?[0-9]+$'
+       ORDER BY a, h, id),
+    al AS (
+      SELECT address AS a, block_height AS h, sum(net_value) AS net
+        FROM (SELECT DISTINCT ON (tx_id, address) tx_id, address, block_height, net_value
+                FROM tx_events
+               WHERE provider = 'alchemy' AND coalesce(status, '') <> 'removed' AND address IS NOT NULL
+               ORDER BY tx_id, address, id) d
+       GROUP BY 1, 2),
+    x AS (
+      SELECT a, h, v, lag(v) OVER (PARTITION BY a ORDER BY h) AS prev_v, lag(h) OVER (PARTITION BY a ORDER BY h) AS prev_h
+        FROM bal
+       WHERE h >= (SELECT min(block_height) FROM tx_events WHERE provider = 'alchemy'))
+    SELECT x.a AS address, x.h AS block, x.v::text AS balance_sats, (x.v - x.prev_v)::text AS balance_change,
+           (SELECT coalesce(sum(al.net), 0) FROM al WHERE al.a = x.a AND al.h > x.prev_h AND al.h <= x.h)::text AS alchemy_net_between,
+           x.h - x.prev_h AS blocks_between
+      FROM x WHERE x.prev_v IS NOT NULL ORDER BY x.h DESC`)
+  const name = (a) => TRACKED_NAMES[a] ?? a
+  const same = bal.filter((r) => r.balance_change === r.alchemy_net_between)
+  const balance_check = {
+    note: 'balance_change = this balance event minus the same wallet\'s previous balance event; alchemy_net_between = sum of Alchemy netValue for that wallet after the previous balance block up to this block',
+    compared: bal.length,
+    equal: same.length,
+    different: bal.length - same.length,
+    latest_examples: bal.slice(0, 8).map((r) => ({ wallet: name(r.address), ...r, address: undefined })),
+    first_differences: bal.filter((r) => r.balance_change !== r.alchemy_net_between).slice(0, 8).map((r) => ({ wallet: name(r.address), ...r, address: undefined })),
+  }
+
+  // 4) The Nov 23 replay: what arrived first, in what order, covering which blocks.
+  const cutoff = new Date(CLEAN_FROM)
+  const [replay_bd_types, replay_bd, replay_bd_oldest, alchemy_start, boots, firstBeat] = await Promise.all([
+    rows(`SELECT event_type, count(*)::int AS n FROM events
+           WHERE provider = 'blockdaemon' AND received_at < $1 GROUP BY 1 ORDER BY 2 DESC`, [cutoff]),
+    rows(`SELECT min(received_at) AS first_event, max(received_at) AS last_event, count(*)::int AS events,
+                 min((body->'data'->>'block_number')::bigint) FILTER (WHERE body->'data'->>'block_number' ~ '^[0-9]+$') AS min_block,
+                 max((body->'data'->>'block_number')::bigint) FILTER (WHERE body->'data'->>'block_number' ~ '^[0-9]+$') AS max_block
+            FROM events WHERE provider = 'blockdaemon' AND received_at < $1`, [cutoff]),
+    rows(`SELECT min(block_time) AS oldest_block_time, max(block_time) AS newest_block_time
+            FROM tx_events WHERE provider = 'blockdaemon' AND status = 'confirmed' AND received_at < $1`, [cutoff]),
+    rows(`SELECT min(received_at) AS first_delivery,
+                 (SELECT block_height FROM tx_events WHERE provider = 'alchemy' ORDER BY received_at, id LIMIT 1) AS first_block,
+                 count(*) FILTER (WHERE received_at < $1)::int AS deliveries_before_cutoff
+            FROM events WHERE provider = 'alchemy'`, [cutoff]),
+    rows("SELECT ts FROM heartbeats WHERE kind = 'boot' ORDER BY ts LIMIT 100"),
+    rows('SELECT min(ts) AS first_heartbeat FROM heartbeats'),
+  ])
+
+  return c.json({
+    served_at: new Date().toISOString(),
+    clean_from: CLEAN_FROM,
+    payload_shapes,
+    alchemy_direction_counts: alchemy_direction,
+    alchemy_status_counts: alchemy_status,
+    blockdaemon_event_type_counts: blockdaemon_event_types,
+    blockdaemon_transfers_with_to_field: transfers_to[0],
+    balance_check,
+    replay: {
+      blockdaemon_events_before_clean_from: replay_bd[0],
+      by_type: replay_bd_types,
+      confirmed_block_times_in_replay: replay_bd_oldest[0],
+      alchemy_start: alchemy_start[0],
+    },
+    receiver_boots: { first_heartbeat: firstBeat[0]?.first_heartbeat ?? null, boots: boots.map((b) => b.ts) },
   })
 })
 
